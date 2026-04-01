@@ -938,6 +938,151 @@ class RegistrationEngine:
             self._log(f"获取 Workspace ID 失败: {e}", "error")
             return None
 
+    def _passwordless_login_flow(self) -> Optional[str]:
+        """
+        Passwordless 登录降级流程。
+
+        当常规注册/登录流程结束后授权 Cookie 里仍没有 workspace 信息时，
+        重新发起一轮 OAuth + Passwordless OTP，尝试拿回带 workspace 的授权态。
+        """
+        try:
+            self._raise_if_cancelled("Passwordless 降级流程开始前任务已取消")
+            self._emit_status("workspace_fallback", "Workspace 缺失，尝试 Passwordless 降级登录")
+            self._log("Cookie 中无 workspace 信息，触发 Passwordless 登录降级流程...", "warning")
+
+            self.http_client.close()
+            self.session = None
+            self.device_id = None
+
+            self._log("重置 HTTP session 并重新开始 OAuth 流程...")
+            if not self._init_session():
+                self._log("Passwordless 降级流程初始化会话失败", "error")
+                return None
+
+            if not self._start_oauth():
+                self._log("Passwordless 降级流程生成 OAuth URL 失败", "error")
+                return None
+
+            did = self._get_device_id()
+            if not did:
+                self._log("Passwordless 降级流程获取 Device ID 失败", "error")
+                return None
+
+            sen_token = self._check_sentinel(did)
+            if not sen_token:
+                self._log("Passwordless 降级流程 Sentinel 检查失败或未启用", "warning")
+
+            self._raise_if_cancelled("Passwordless 降级流程提交登录表单前任务已取消")
+            login_body = (
+                f'{{"username":{{"value":"{self.email}","kind":"email"}},"screen_hint":"login"}}'
+            )
+            headers = {
+                "referer": "https://auth.openai.com/log-in",
+                "accept": "application/json",
+                "content-type": "application/json",
+            }
+            if sen_token:
+                headers["openai-sentinel-token"] = json.dumps(
+                    {
+                        "p": "",
+                        "t": "",
+                        "c": sen_token,
+                        "id": did,
+                        "flow": "authorize_continue",
+                    }
+                )
+
+            response = self.session.post(
+                OPENAI_API_ENDPOINTS["signup"],
+                headers=headers,
+                data=login_body,
+                timeout=15,
+            )
+            self._log(f"Passwordless 登录表单响应状态: {response.status_code}")
+            if response.status_code != 200:
+                self._log(f"提交 Passwordless 登录表单失败: {response.text[:200]}", "error")
+                return None
+
+            try:
+                response_data = response.json() or {}
+                page_type = str((response_data.get("page") or {}).get("type") or "").strip()
+                if page_type:
+                    self._log(f"Passwordless 登录响应页面类型: {page_type}")
+            except Exception:
+                pass
+
+            self._raise_if_cancelled("Passwordless 降级流程发送 OTP 前任务已取消")
+            otp_response = self.session.post(
+                OPENAI_API_ENDPOINTS["passwordless_send_otp"],
+                headers={
+                    "referer": "https://auth.openai.com/log-in/password",
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+                timeout=15,
+            )
+            self._log(f"Passwordless OTP 响应状态: {otp_response.status_code}")
+            if otp_response.status_code != 200:
+                self._log(f"发送 Passwordless OTP 失败: {otp_response.text[:200]}", "error")
+                return None
+
+            self._raise_if_cancelled("Passwordless 降级流程等待 OTP 前任务已取消")
+            self._otp_sent_at = time.time()
+            code = self._get_verification_code()
+            if not code:
+                self._log("Passwordless 降级流程获取验证码失败", "error")
+                return None
+
+            validate_response = self.session.post(
+                OPENAI_API_ENDPOINTS["validate_otp"],
+                headers={
+                    "referer": "https://auth.openai.com/log-in/email-otp",
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+                data=f'{{"code":"{code}"}}',
+                timeout=15,
+            )
+            self._log(f"Passwordless 验证码校验状态: {validate_response.status_code}")
+            if validate_response.status_code != 200:
+                self._log(f"验证 Passwordless OTP 失败: {validate_response.text[:200]}", "error")
+                return None
+
+            continue_url = ""
+            try:
+                validate_data = validate_response.json() or {}
+                continue_url = str(validate_data.get("continue_url") or "").strip()
+            except Exception:
+                continue_url = ""
+
+            if continue_url:
+                self._log(f"访问 Passwordless continue_url: {continue_url[:100]}...")
+                started_at = time.time()
+                consent_response = self.session.get(continue_url, timeout=20)
+                self._log_timed_http_result("Passwordless continue_url", started_at, consent_response)
+
+                workspace_id = self._extract_workspace_id_from_response(
+                    response=consent_response,
+                    html=consent_response.text or "",
+                    url=str(getattr(consent_response, "url", "") or ""),
+                )
+                if workspace_id:
+                    self._log(f"Passwordless 登录成功，获取到 Workspace ID: {workspace_id}")
+                    return workspace_id
+
+            workspace_id = self._get_workspace_id()
+            if workspace_id:
+                self._log(f"Passwordless 登录成功，获取到 Workspace ID: {workspace_id}")
+            else:
+                self._log("Passwordless 登录后仍未获取到 Workspace ID", "error")
+            return workspace_id
+
+        except TaskCancelledError:
+            raise
+        except Exception as e:
+            self._log(f"Passwordless 登录流程异常: {e}", "error")
+            return None
+
     def _extract_workspace_id_from_cookie(self, cookie_value: str) -> Optional[str]:
         """从授权 Cookie 中提取 Workspace ID。"""
         for auth_json in self._decode_cookie_json_candidates(cookie_value):
@@ -1746,8 +1891,10 @@ class RegistrationEngine:
                 self._emit_status("workspace_extract", "从授权态提取 Workspace ID", step_index=next_step)
                 workspace_id = self._get_workspace_id()
                 if not workspace_id:
-                    result.error_message = "获取 Workspace ID 失败"
-                    return result
+                    workspace_id = self._passwordless_login_flow()
+                    if not workspace_id:
+                        result.error_message = "获取 Workspace ID 失败（Passwordless 降级也失败）"
+                        return result
 
                 result.workspace_id = workspace_id
 
